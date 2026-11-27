@@ -152,128 +152,144 @@ static uint32_t *tokenize(const uint16_t *text, uint32_t nchars, Intern *in,
 
 // ---------------------------------------------------------------- Myers search
 
-// The trace stores, for each depth d and diagonal k, the furthest x reached
-// after following the snake, encoded as x + 2 (0 means the diagonal was never
-// reached; x is -1 when no line has been consumed yet). Index of (d, k):
-// d*d + (k + d). Depth d holds 2d+1 entries, so depth d's block starts at d*d.
-typedef struct {
-  int32_t *v;
-  int32_t cap_d; // largest d the trace currently holds room for
-} Trace;
-
-static int trace_reserve(Trace *t, int32_t d) {
-  if (t->v != NULL && d <= t->cap_d) return 1;
-  int32_t nd = t->cap_d ? t->cap_d : 64;
-  while (nd < d) nd *= 2;
-  size_t need = (size_t)(nd + 1) * (size_t)(nd + 1);
-  int32_t *nv = (int32_t *)realloc(t->v, need * sizeof(int32_t));
-  if (!nv) return 0;
-  t->v = nv;
-  t->cap_d = nd;
-  return 1;
-}
-
-static inline int32_t trace_get(const Trace *t, int32_t d, int32_t k) {
-  if (k < -d || k > d) return 0;
-  return t->v[d * d + (k + d)];
-}
+// The trace stores, for each depth d, the furthest x reached after the
+// snake, encoded as x + 2 (0 = the diagonal was never reached; x is -1 when
+// no line has been consumed yet). Row d holds 2d+1 entries, and rows are
+// allocated one at a time, so growing the trace never copies it. Entries are
+// uint16_t while both texts have fewer than 65533 lines (x tops out at
+// n - 1, so x + 2 <= n + 1 fits with room), and int32_t otherwise. Both
+// widths are stamped out of one body by the macro below, so the search
+// logic — candidates, deletion-preferred ties, snake, backtrack — is
+// identical in the two cases.
 
 // The edit script of a[0..n) into b[0..m): runs of {kind, count} in order,
 // kind 0 = keep, 1 = delete, 2 = insert. Returns the run count, or -1 on error.
 // The caller frees *runs_out.
 typedef struct { uint8_t kind; uint32_t count; } Run;
 
+static int push_run(Run **rev, size_t *rev_n, size_t *rev_cap,
+                    uint8_t kind, uint32_t count) {
+  if (count == 0) return 1;
+  if (*rev_n == *rev_cap) {
+    size_t nc = *rev_cap ? *rev_cap * 2 : 64;
+    Run *nr = (Run *)realloc(*rev, nc * sizeof(Run));
+    if (!nr) return 0;
+    *rev = nr;
+    *rev_cap = nc;
+  }
+  (*rev)[*rev_n].kind = kind;
+  (*rev)[*rev_n].count = count;
+  (*rev_n)++;
+  return 1;
+}
+
+#define MYERS_RUNS(ELEM, NAME) \
+static int NAME(const uint32_t *a, int32_t n, const uint32_t *b, \
+                int32_t m, Run **runs_out) { \
+  ELEM **rows = NULL; \
+  int32_t rows_cap = 0, rows_n = 0; \
+  int32_t D = -1, k_final = 0; \
+  int32_t x = -1, y = -1; \
+  while (x + 1 < n && y + 1 < m && a[x + 1] == b[y + 1]) { x++; y++; } \
+  rows = (ELEM **)malloc(sizeof(ELEM *)); \
+  if (!rows) return -1; \
+  rows_cap = 1; \
+  rows[0] = (ELEM *)malloc(sizeof(ELEM)); \
+  if (!rows[0]) { free(rows); return -1; } \
+  rows_n = 1; \
+  rows[0][0] = (ELEM)(x + 2); \
+  if (x + 1 >= n && y + 1 >= m) { D = 0; k_final = 0; } \
+  for (int32_t d = 1; D < 0 && d <= n + m; d++) { \
+    if (d >= rows_cap) { \
+      int32_t nc = rows_cap ? rows_cap * 2 : 64; \
+      while (nc <= d) nc *= 2; \
+      ELEM **nr = (ELEM **)realloc(rows, (size_t)nc * sizeof(ELEM *)); \
+      if (!nr) goto fail; \
+      rows = nr; rows_cap = nc; \
+    } \
+    ELEM *vcur = (ELEM *)malloc((size_t)(2 * d + 1) * sizeof(ELEM)); \
+    if (!vcur) goto fail; \
+    rows[d] = vcur; \
+    rows_n = d + 1; \
+    const ELEM * __restrict__ vprev = rows[d - 1]; \
+    const int32_t lim = 2 * (d - 1); \
+    for (int32_t k = -d; k <= d; k += 2) { \
+      const int32_t idx = k + d; \
+      const int32_t ri = idx - 2, ai = idx; \
+      const int32_t rm = (ri >= 0) ? vprev[ri] : 0; \
+      const int32_t ad = (ai <= lim) ? vprev[ai] : 0; \
+      const int can_rm = rm != 0 && rm - 1 < n; \
+      const int can_ad = ad != 0 && (ad - 2) - k < m; \
+      if (!can_rm && !can_ad) { vcur[idx] = 0; continue; } \
+      const int32_t by_del = can_rm ? rm - 1 : -2; \
+      const int32_t by_ins = can_ad ? ad - 2 : -2; \
+      if (by_del >= by_ins) x = by_del; \
+      else x = by_ins; \
+      y = x - k; \
+      while (x + 1 < n && y + 1 < m && a[x + 1] == b[y + 1]) { x++; y++; } \
+      vcur[idx] = (ELEM)(x + 2); \
+      if (x + 1 >= n && y + 1 >= m) { D = d; k_final = k; break; } \
+    } \
+  } \
+  if (D < 0) goto fail; \
+  { \
+    Run *rev = NULL; \
+    size_t rev_n = 0, rev_cap = 0; \
+    int ok = 1; \
+    x = (int32_t)rows[D][k_final] - 2; \
+    int32_t k = k_final; \
+    for (int32_t d = D; ok && d >= 1; d--) { \
+      const ELEM *row = rows[d - 1]; \
+      int32_t ki = (k - 1) + (d - 1); \
+      int32_t kj = (k + 1) + (d - 1); \
+      int32_t rm = (ki >= 0 && ki <= 2 * (d - 1)) ? row[ki] : 0; \
+      int32_t ad = (kj >= 0 && kj <= 2 * (d - 1)) ? row[kj] : 0; \
+      int can_rm = rm != 0 && rm - 1 < n; \
+      int can_ad = ad != 0 && (ad - 2) - k < m; \
+      int32_t by_del = can_rm ? rm - 1 : -2; \
+      int32_t by_ins = can_ad ? ad - 2 : -2; \
+      int32_t x_start; \
+      uint8_t op; \
+      int32_t prev_k; \
+      if (by_del >= by_ins) { x_start = by_del; op = 1; prev_k = k - 1; } \
+      else { x_start = by_ins; op = 2; prev_k = k + 1; } \
+      if (!push_run(&rev, &rev_n, &rev_cap, 0, (uint32_t)(x - x_start))) ok = 0; \
+      if (ok && !push_run(&rev, &rev_n, &rev_cap, op, 1)) ok = 0; \
+      x = (prev_k == k - 1) ? rm - 2 : ad - 2; \
+      k = prev_k; \
+    } \
+    if (ok && !push_run(&rev, &rev_n, &rev_cap, 0, (uint32_t)(x + 1))) ok = 0; \
+    Run *runs = NULL; \
+    int32_t rn = 0; \
+    if (ok) { \
+      runs = (Run *)malloc((rev_n ? rev_n : 1) * sizeof(Run)); \
+      if (!runs) ok = 0; \
+    } \
+    if (ok) { \
+      for (size_t i = rev_n; i-- > 0;) { \
+        if (rn > 0 && runs[rn - 1].kind == rev[i].kind) runs[rn - 1].count += rev[i].count; \
+        else { runs[rn].kind = rev[i].kind; runs[rn].count = rev[i].count; rn++; } \
+      } \
+    } \
+    free(rev); \
+    for (int32_t i = 0; i < rows_n; i++) free(rows[i]); \
+    free(rows); \
+    if (!ok) { free(runs); return -1; } \
+    *runs_out = runs; \
+    return rn; \
+  } \
+fail: \
+  if (rows) { for (int32_t i = 0; i < rows_n; i++) free(rows[i]); free(rows); } \
+  return -1; \
+}
+
+MYERS_RUNS(uint16_t, myers_runs_u16)
+MYERS_RUNS(int32_t, myers_runs_i32)
+
 static int myers_runs(const uint32_t *a, int32_t n, const uint32_t *b,
                       int32_t m, Run **runs_out) {
-  Trace tr = {NULL, 0};
-  int32_t D = -1, k_final = 0;
-  if (!trace_reserve(&tr, 0)) return -1;
-  // d = 0: the snake from (-1, -1).
-  int32_t x = -1, y = -1;
-  while (x + 1 < n && y + 1 < m && a[x + 1] == b[y + 1]) { x++; y++; }
-  tr.v[0] = x + 2;
-  if (x + 1 >= n && y + 1 >= m) { D = 0; k_final = 0; }
-  for (int32_t d = 1; D < 0 && d <= n + m; d++) {
-    if (!trace_reserve(&tr, d)) { free(tr.v); return -1; }
-    // Direct indexing keeps every iteration's loads independent, so the
-    // CPU can overlap them; the rows are disjoint parts of the trace.
-    const int32_t * __restrict__ vprev = tr.v + (d - 1) * (d - 1);
-    int32_t * __restrict__ vcur = tr.v + d * d;
-    const int32_t lim = 2 * (d - 1); // last valid index of the previous row
-    for (int32_t k = -d; k <= d; k += 2) {
-      const int32_t idx = k + d;
-      // Candidates from d-1: deletion from k-1, insertion from k+1.
-      const int32_t ri = idx - 2, ai = idx;
-      const int32_t rm = (ri >= 0) ? vprev[ri] : 0; // removePath.oldPos + 2
-      const int32_t ad = (ai <= lim) ? vprev[ai] : 0; // addPath.oldPos + 2
-      // A move past the end of either text is no candidate.
-      const int can_rm = rm != 0 && rm - 1 < n;      // removePath.oldPos + 1 < oldLen
-      const int can_ad = ad != 0 && (ad - 2) - k < m; // addPath.oldPos - k < newLen
-      if (!can_rm && !can_ad) { vcur[idx] = 0; continue; }
-      // The candidate further into the old text; the deletion on a tie.
-      const int32_t by_del = can_rm ? rm - 1 : -2; // removePath.oldPos + 1
-      const int32_t by_ins = can_ad ? ad - 2 : -2; // addPath.oldPos
-      if (by_del >= by_ins) x = by_del;       // deletion: x moves one past
-      else x = by_ins;                        // insertion: x stays
-      y = x - k;
-      while (x + 1 < n && y + 1 < m && a[x + 1] == b[y + 1]) { x++; y++; }
-      vcur[idx] = x + 2;
-      if (x + 1 >= n && y + 1 >= m) { D = d; k_final = k; break; }
-    }
-  }
-  if (D < 0) { free(tr.v); return -1; }
-
-  // Backtrack from (D, k_final), rebuilding the runs in reverse.
-  Run *rev = NULL;
-  size_t rev_n = 0, rev_cap = 0;
-#define PUSH(kind_, count_) do { \
-    if ((count_) == 0) break; \
-    if (rev_n == rev_cap) { \
-      rev_cap = rev_cap ? rev_cap * 2 : 64; \
-      Run *nr = (Run *)realloc(rev, rev_cap * sizeof(Run)); \
-      if (!nr) { free(rev); free(tr.v); return -1; } \
-      rev = nr; \
-    } \
-    rev[rev_n].kind = (uint8_t)(kind_); \
-    rev[rev_n].count = (uint32_t)(count_); \
-    rev_n++; \
-  } while (0)
-
-  x = trace_get(&tr, D, k_final) - 2;
-  int32_t k = k_final;
-  for (int32_t d = D; d >= 1; d--) {
-    int32_t rm = trace_get(&tr, d - 1, k - 1);
-    int32_t ad = trace_get(&tr, d - 1, k + 1);
-    int can_rm = rm != 0 && rm - 1 < n;
-    int can_ad = ad != 0 && (ad - 2) - k < m;
-    int32_t by_del = can_rm ? rm - 1 : -2;
-    int32_t by_ins = can_ad ? ad - 2 : -2;
-    int32_t x_start;
-    uint8_t op;
-    int32_t prev_k;
-    if (by_del >= by_ins) { x_start = by_del; op = 1; prev_k = k - 1; }
-    else { x_start = by_ins; op = 2; prev_k = k + 1; }
-    PUSH(0, x - x_start); // the snake's kept lines
-    PUSH(op, 1);
-    // Step back to the end of the previous depth's snake.
-    x = (prev_k == k - 1) ? rm - 2 : ad - 2;
-    k = prev_k;
-  }
-  PUSH(0, x + 1); // the d=0 snake, from (-1, -1)
-#undef PUSH
-
-  // Reverse into forward runs, merging neighbours of one kind.
-  Run *runs = (Run *)malloc((rev_n ? rev_n : 1) * sizeof(Run));
-  if (!runs) { free(rev); free(tr.v); return -1; }
-  int32_t rn = 0;
-  for (size_t i = rev_n; i-- > 0;) {
-    if (rn > 0 && runs[rn - 1].kind == rev[i].kind) runs[rn - 1].count += rev[i].count;
-    else { runs[rn].kind = rev[i].kind; runs[rn].count = rev[i].count; rn++; }
-  }
-  free(rev);
-  free(tr.v);
-  *runs_out = runs;
-  return rn;
+  if (n < 65533 && m < 65533) return myers_runs_u16(a, n, b, m, runs_out);
+  return myers_runs_i32(a, n, b, m, runs_out);
 }
 
 // ---------------------------------------------------------------- the patch
@@ -289,13 +305,30 @@ static int write_line(Buf *out, uint16_t op, const uint16_t *line, uint32_t len)
   return 1;
 }
 
+// How many lines the rule sees in a text: one after every U+000A, plus a
+// last line without one; the empty text has none.
+static uint32_t count_lines(const uint16_t *text, uint32_t nchars) {
+  uint32_t n = 0;
+  for (uint32_t i = 0; i < nchars; i++) if (text[i] == 0x000A) n++;
+  if (nchars > 0 && text[nchars - 1] != 0x000A) n++;
+  return n;
+}
+
 // The whole patch, written to `out` as UTF-16 code units. Returns 0 on error.
 static int diff_patch(const uint16_t *old_text, uint32_t old_nchars,
                       const uint16_t *new_text, uint32_t new_nchars,
                       Buf *out) {
   Intern in;
-  // 2^15 slots is roomy for ~40k lines (load stays low with repeats).
-  if (!intern_init(&in, 1u << 15)) return 0;
+  // Size the table from the line count. Distinct lines are at most the
+  // total lines, and the table must never fill: intern_get probes forever
+  // for an empty slot when none is left. Keep the load at or below one half.
+  // (The practice cases already carry ~16k-23k distinct lines per text, so
+  // the old fixed 2^15 slots sat close to the edge; a text of 66k unique
+  // lines hung the entry outright.)
+  uint32_t total_lines = count_lines(old_text, old_nchars) + count_lines(new_text, new_nchars);
+  uint32_t cap = 1u << 15;
+  while ((uint64_t)cap < (uint64_t)total_lines * 2) cap <<= 1;
+  if (!intern_init(&in, cap)) return 0;
   uint32_t n = 0, m = 0;
   uint32_t *a = tokenize(old_text, old_nchars, &in, &n);
   uint32_t *b = tokenize(new_text, new_nchars, &in, &m);
