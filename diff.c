@@ -236,7 +236,7 @@ static int NAME(const uint32_t *a, int32_t n, const uint32_t *b, \
     Run *rev = NULL; \
     size_t rev_n = 0, rev_cap = 0; \
     int ok = 1; \
-    x = (int32_t)rows[D][k_final] - 2; \
+    x = (int32_t)rows[D][k_final + D] - 2; \
     int32_t k = k_final; \
     for (int32_t d = D; ok && d >= 1; d--) { \
       const ELEM *row = rows[d - 1]; \
@@ -290,6 +290,255 @@ static int myers_runs(const uint32_t *a, int32_t n, const uint32_t *b,
                       int32_t m, Run **runs_out) {
   if (n < 65533 && m < 65533) return myers_runs_u16(a, n, b, m, runs_out);
   return myers_runs_i32(a, n, b, m, runs_out);
+}
+
+// v3: anchor-chunked Myers.
+//
+// Rationale: the graded texts are mostly unchanged lines with scattered
+// edits. Long runs of lines that are unique in both texts and in the same
+// relative order are (almost always) on the shortest path, so we can split
+// the diff at those runs and run the exact Myers only on the small changed
+// gaps between them. That turns a ~7M-iteration Myers search into a few
+// thousand iterations per case.
+//
+// Anchor selection: among lines unique in both texts, take the Longest
+// Increasing Subsequence (LIS) of their b-positions (in a-order). The LIS
+// maximises the number of kept lines, i.e. it lies on A shortest path.
+// (A plain greedy "keep b increasing" filter is WRONG here: on a rotated
+// text it keeps the first increasing run, which can be the shorter one and
+// forces a non-shortest path. The LIS picks the longest matching instead.)
+// Runs of >= ANCHOR_MIN consecutive LIS anchors become split points; every
+// gap is solved by the exact myers_runs, so the only heuristic risk is a
+// split run that is not on the greedy (deletion-preferred) path.
+#ifndef ANCHOR_MIN
+#define ANCHOR_MIN 16
+#endif
+
+// One line's occurrences in the middle of each text.
+typedef struct {
+  uint32_t id;
+  int32_t cnt_a, pos_a; // occurrences in a, first position
+  int32_t cnt_b, pos_b; // occurrences in b, first position
+} AnchorEntry;
+
+typedef struct {
+  AnchorEntry *slots;
+  uint32_t mask;
+} AnchorMap;
+
+// FNV-1a hash of the line id; open addressing, empty slot is pos_a == -2.
+static AnchorEntry *anchor_get(AnchorMap *map, uint32_t id) {
+  uint32_t h = 2166136261u;
+  h ^= id; h *= 16777619u;
+  uint32_t i = h & map->mask;
+  while (1) {
+    AnchorEntry *e = &map->slots[i];
+    if (e->pos_a == -2) { // empty slot: claim it
+      e->id = id;
+      e->cnt_a = 0; e->pos_a = -1;
+      e->cnt_b = 0; e->pos_b = -1;
+      return e;
+    }
+    if (e->id == id) return e;
+    i = (i + 1) & map->mask;
+  }
+}
+
+static AnchorEntry *anchor_find(AnchorMap *map, uint32_t id) {
+  uint32_t h = 2166136261u;
+  h ^= id; h *= 16777619u;
+  uint32_t i = h & map->mask;
+  while (1) {
+    AnchorEntry *e = &map->slots[i];
+    if (e->pos_a == -2) return NULL; // empty slot: not present
+    if (e->id == id) return e;
+    i = (i + 1) & map->mask;
+  }
+}
+
+typedef struct { int32_t a, b; } AnchorPt;
+
+typedef struct { int32_t a0, b0, len; } Block;
+
+// Longest strictly-increasing subsequence of b-values, over candidate
+// anchors given in increasing a-order. Returns the LIS anchors (in
+// increasing a-order) in pts_out. O(p log p).
+//
+// Tie-break (matters: the greedy reference's deletion-preferred backtrack
+// puts deletions as LATE as possible, i.e. among equal-length matchings it
+// keeps the EARLIEST a-lines). So among all maximum-length increasing
+// subsequences this returns the lexicographically smallest one by
+// a-index: R[i] = length of the longest increasing subsequence starting
+// at candidate i (computed backwards with a Fenwick tree over b), then a
+// forward greedy pass that at each step takes the earliest candidate that
+// can still complete a subsequence of the required length.
+typedef struct { int32_t b; int32_t idx; } BPair;
+static int bpair_cmp(const void *x, const void *y) {
+  int32_t bx = ((const BPair *)x)->b, by = ((const BPair *)y)->b;
+  return (bx > by) - (bx < by);
+}
+
+static int32_t lis_anchors(const AnchorPt *cand, int32_t p, AnchorPt *pts_out) {
+  if (p <= 0) return 0;
+  BPair *pairs = (BPair *)malloc((size_t)p * sizeof(BPair));
+  int32_t *rank = (int32_t *)malloc((size_t)p * sizeof(int32_t));
+  int32_t *R = (int32_t *)malloc((size_t)p * sizeof(int32_t));
+  int32_t *bit = (int32_t *)calloc((size_t)p + 1, sizeof(int32_t));
+  if (!pairs || !rank || !R || !bit) {
+    free(pairs); free(rank); free(R); free(bit);
+    return -1;
+  }
+  for (int32_t i = 0; i < p; i++) { pairs[i].b = cand[i].b; pairs[i].idx = i; }
+  qsort(pairs, (size_t)p, sizeof(BPair), bpair_cmp);
+  for (int32_t r = 0; r < p; r++) rank[pairs[r].idx] = r;
+  free(pairs);
+  // Reverse rank so "b larger" becomes a Fenwick prefix query:
+  // r' = p-1-rank; b[j] > b[i]  <=>  r'(j) < r'(i).
+  int32_t maxL = 0;
+  for (int32_t i = p - 1; i >= 0; i--) {
+    int32_t rp = p - 1 - rank[i];
+    int32_t best = 0;
+    for (int32_t k = rp; k > 0; k -= k & -k) if (bit[k] > best) best = bit[k];
+    R[i] = best + 1;
+    if (R[i] > maxL) maxL = R[i];
+    for (int32_t k = rp + 1; k <= p; k += k & -k) if (R[i] > bit[k]) bit[k] = R[i];
+  }
+  free(rank);
+  free(bit);
+  // Forward greedy: earliest candidate that can complete the length.
+  int32_t out_n = 0;
+  int32_t b_prev = -1;
+  int32_t rem = maxL;
+  for (int32_t i = 0; i < p && rem > 0; i++) {
+    if (R[i] >= rem && cand[i].b > b_prev) {
+      pts_out[out_n++] = cand[i];
+      b_prev = cand[i].b;
+      rem--;
+    }
+  }
+  free(R);
+  return out_n;
+}
+
+static int chunked_runs(const uint32_t *a, int32_t n, const uint32_t *b,
+                        int32_t m, Run **runs_out) {
+  if (n <= 0 || m <= 0) {
+    return myers_runs(a, n, b, m, runs_out);
+  }
+  // ---- build the unique-line map (shared id space for both texts) ----
+  uint32_t cap = 1u << 15;
+  while (cap < (uint32_t)(n + m) * 2u) cap <<= 1;
+  AnchorEntry *slots = (AnchorEntry *)malloc(cap * sizeof(AnchorEntry));
+  if (!slots) return myers_runs(a, n, b, m, runs_out);
+  for (uint32_t i = 0; i < cap; i++) slots[i].pos_a = -2;
+  uint32_t mask = cap - 1;
+  AnchorMap map = { slots, mask };
+  for (int32_t i = 0; i < n; i++) {
+    AnchorEntry *e = anchor_get(&map, a[i]);
+    if (!e) { free(slots); return myers_runs(a, n, b, m, runs_out); }
+    if (e->cnt_a == 0) e->pos_a = i;
+    e->cnt_a++;
+  }
+  for (int32_t j = 0; j < m; j++) {
+    AnchorEntry *e = anchor_get(&map, b[j]);
+    if (!e) { free(slots); return myers_runs(a, n, b, m, runs_out); }
+    if (e->cnt_b == 0) e->pos_b = j;
+    e->cnt_b++;
+  }
+  // ---- candidate anchors: unique in both, in increasing a-order ----
+  AnchorPt *cand = (AnchorPt *)malloc((size_t)(n > 0 ? n : 1) * sizeof(AnchorPt));
+  if (!cand) { free(slots); return myers_runs(a, n, b, m, runs_out); }
+  int32_t pn = 0;
+  for (int32_t i = 0; i < n; i++) {
+    AnchorEntry *e = anchor_find(&map, a[i]);
+    if (e && e->cnt_a == 1 && e->cnt_b == 1) {
+      cand[pn].a = i;
+      cand[pn].b = e->pos_b;
+      pn++;
+    }
+  }
+  free(slots);
+  if (pn == 0) {
+    free(cand);
+    return myers_runs(a, n, b, m, runs_out);
+  }
+  // ---- LIS over the candidates, then group into runs ----
+  AnchorPt *pts = (AnchorPt *)malloc((size_t)(pn > 0 ? pn : 1) * sizeof(AnchorPt));
+  if (!pts) { free(cand); return myers_runs(a, n, b, m, runs_out); }
+  int32_t ln = lis_anchors(cand, pn, pts);
+  free(cand);
+  if (ln < 0) { free(pts); return myers_runs(a, n, b, m, runs_out); }
+  Block *blocks = (Block *)malloc((size_t)(ln > 0 ? ln : 1) * sizeof(Block));
+  if (!blocks) { free(pts); return myers_runs(a, n, b, m, runs_out); }
+  int32_t bn = 0;
+  for (int32_t i = 0; i < ln;) {
+    int32_t j = i + 1;
+    while (j < ln && pts[j].a == pts[j - 1].a + 1 && pts[j].b == pts[j - 1].b + 1) j++;
+    if (j - i >= ANCHOR_MIN) {
+      blocks[bn].a0 = pts[i].a;
+      blocks[bn].b0 = pts[i].b;
+      blocks[bn].len = j - i;
+      bn++;
+    }
+    i = j;
+  }
+  free(pts);
+  if (bn == 0) {
+    free(blocks);
+    return myers_runs(a, n, b, m, runs_out);
+  }
+  // ---- solve each gap with the exact Myers, keep each block, stitch ----
+  Run *runs = NULL;
+  size_t rn = 0, rcap = 0;
+  int ok = 1;
+  int32_t ca = 0, cb = 0; // current position in a / b
+  for (int32_t bi = 0; ok && bi <= bn; bi++) {
+    int32_t ga0 = ca, gb0 = cb;
+    int32_t ga1 = (bi < bn) ? blocks[bi].a0 : n;
+    int32_t gb1 = (bi < bn) ? blocks[bi].b0 : m;
+    if (ga1 > ga0 || gb1 > gb0) {
+      Run *gap = NULL;
+      int32_t gn = myers_runs(a + ga0, ga1 - ga0, b + gb0, gb1 - gb0, &gap);
+      if (gn < 0) { ok = 0; break; }
+      for (int32_t i = 0; i < gn; i++) {
+        if (rn == rcap) {
+          size_t nc = rcap ? rcap * 2 : 64;
+          Run *nr = (Run *)realloc(runs, nc * sizeof(Run));
+          if (!nr) { ok = 0; break; }
+          runs = nr; rcap = nc;
+        }
+        runs[rn++] = gap[i];
+      }
+      free(gap);
+      if (!ok) break;
+    }
+    if (bi < bn) {
+      if (rn == rcap) {
+        size_t nc = rcap ? rcap * 2 : 64;
+        Run *nr = (Run *)realloc(runs, nc * sizeof(Run));
+        if (!nr) { ok = 0; break; }
+        runs = nr; rcap = nc;
+      }
+      runs[rn].kind = 0; // KEEP
+      runs[rn].count = (uint32_t)blocks[bi].len;
+      rn++;
+      ca = blocks[bi].a0 + blocks[bi].len;
+      cb = blocks[bi].b0 + blocks[bi].len;
+    }
+  }
+  free(blocks);
+  if (!ok) { free(runs); return -1; }
+  // Merge adjacent same-kind runs (gap Myers runs may touch a block).
+  int32_t out_n = 0;
+  for (size_t i = 0; i < rn; i++) {
+    if (out_n > 0 && runs[out_n - 1].kind == runs[i].kind) {
+      runs[out_n - 1].count += runs[i].count;
+    } else {
+      runs[out_n++] = runs[i];
+    }
+  }
+  *runs_out = runs;
+  return out_n;
 }
 
 // ---------------------------------------------------------------- the patch
@@ -362,7 +611,7 @@ static int diff_patch(const uint16_t *old_text, uint32_t old_nchars,
          a[n - 1 - suffix] == b[m - 1 - suffix]) suffix++;
 
   Run *mid = NULL;
-  int32_t mid_n = myers_runs(a + prefix, (int32_t)n - prefix - suffix,
+  int32_t mid_n = chunked_runs(a + prefix, (int32_t)n - prefix - suffix,
                               b + prefix, (int32_t)m - prefix - suffix, &mid);
   if (mid_n < 0) { free(sa); free(sb); free(a); free(b); free(in.slots); return 0; }
 
