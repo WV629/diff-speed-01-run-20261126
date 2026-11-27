@@ -80,10 +80,22 @@ typedef struct {
 } Intern;
 
 static uint64_t line_hash(const uint16_t *p, uint32_t len) {
-  // FNV-1a over the code units.
+  // FNV-1a, but four code units (8 bytes) at a time: the intern table only
+  // uses the hash to pick a starting slot (equality is by memcmp), so the
+  // hash affects speed, never the ids or the output.
   uint64_t h = 1469598103934665603ULL;
-  for (uint32_t i = 0; i < len; i++) {
-    h ^= (uint64_t)p[i];
+  uint32_t n4 = len / 4;
+  for (uint32_t i = 0; i < n4; i++) {
+    uint64_t w;
+    memcpy(&w, p + i * 4, 8);
+    h ^= w;
+    h *= 1099511628211ULL;
+    h ^= h >> 29;
+  }
+  const uint16_t *r = p + n4 * 4;
+  uint32_t rem = len % 4;
+  for (uint32_t i = 0; i < rem; i++) {
+    h ^= (uint64_t)r[i];
     h *= 1099511628211ULL;
   }
   h ^= (uint64_t)len * 0x9E3779B97F4A7C15ULL;
@@ -113,41 +125,6 @@ static uint32_t intern_get(Intern *t, const uint16_t *p, uint32_t len) {
     if (e->len == len && memcmp(e->ptr, p, (size_t)len * 2) == 0) return e->id;
     i = (i + 1) & mask;
   }
-}
-
-// ---------------------------------------------------------------- tokenize
-
-// Split text (UTF-16 code units) after every U+000A. A last line without a
-// newline is a line too; the empty text has no lines.
-static uint32_t *tokenize(const uint16_t *text, uint32_t nchars, Intern *in,
-                          uint32_t *out_n) {
-  uint32_t cap = 1024, n = 0;
-  uint32_t *ids = (uint32_t *)malloc(cap * sizeof(uint32_t));
-  if (!ids) return NULL;
-  uint32_t start = 0;
-  for (uint32_t i = 0; i < nchars; i++) {
-    if (text[i] == 0x000A) {
-      if (n == cap) {
-        cap *= 2;
-        uint32_t *ni = (uint32_t *)realloc(ids, cap * sizeof(uint32_t));
-        if (!ni) { free(ids); return NULL; }
-        ids = ni;
-      }
-      ids[n++] = intern_get(in, text + start, i + 1 - start);
-      start = i + 1;
-    }
-  }
-  if (start < nchars) {
-    if (n == cap) {
-      cap *= 2;
-      uint32_t *ni = (uint32_t *)realloc(ids, cap * sizeof(uint32_t));
-      if (!ni) { free(ids); return NULL; }
-      ids = ni;
-    }
-    ids[n++] = intern_get(in, text + start, nchars - start);
-  }
-  *out_n = n;
-  return ids;
 }
 
 // ---------------------------------------------------------------- Myers search
@@ -567,27 +544,15 @@ static uint32_t count_lines(const uint16_t *text, uint32_t nchars) {
 static int diff_patch(const uint16_t *old_text, uint32_t old_nchars,
                       const uint16_t *new_text, uint32_t new_nchars,
                       Buf *out) {
-  Intern in;
-  // Size the table from the line count. Distinct lines are at most the
-  // total lines, and the table must never fill: intern_get probes forever
-  // for an empty slot when none is left. Keep the load at or below one half.
-  // (The practice cases already carry ~16k-23k distinct lines per text, so
-  // the old fixed 2^15 slots sat close to the edge; a text of 66k unique
-  // lines hung the entry outright.)
-  uint32_t total_lines = count_lines(old_text, old_nchars) + count_lines(new_text, new_nchars);
-  uint32_t cap = 1u << 15;
-  while ((uint64_t)cap < (uint64_t)total_lines * 2) cap <<= 1;
-  if (!intern_init(&in, cap)) return 0;
-  uint32_t n = 0, m = 0;
-  uint32_t *a = tokenize(old_text, old_nchars, &in, &n);
-  uint32_t *b = tokenize(new_text, new_nchars, &in, &m);
-  if (!a || !b) { free(a); free(b); free(in.slots); return 0; }
-
-  // Keep each line's span for output.
+  // Split both texts into line spans first (one scan each, no hashing).
+  // The spans are what the formatter prints from, so they are needed
+  // regardless; ids are only needed for the changed middle.
   typedef struct { const uint16_t *ptr; uint32_t len; } Span;
+  uint32_t n = count_lines(old_text, old_nchars);
+  uint32_t m = count_lines(new_text, new_nchars);
   Span *sa = (Span *)malloc((n ? n : 1) * sizeof(Span));
   Span *sb = (Span *)malloc((m ? m : 1) * sizeof(Span));
-  if (!sa || !sb) { free(sa); free(sb); free(a); free(b); free(in.slots); return 0; }
+  if (!sa || !sb) { free(sa); free(sb); return 0; }
   {
     uint32_t start = 0, li = 0;
     for (uint32_t i = 0; i < old_nchars; i++) {
@@ -603,16 +568,42 @@ static int diff_patch(const uint16_t *old_text, uint32_t old_nchars,
     if (start < new_nchars) { sb[li].ptr = new_text + start; sb[li].len = new_nchars - start; li++; }
   }
 
-  // Common prefix, then common suffix of what is left.
+  // Common prefix, then common suffix, by line CONTENT. This is identical
+  // to comparing interned ids (two lines share an id iff their content is
+  // equal), and it avoids interning the long unchanged head and tail: only
+  // the middle lines ever enter the intern table.
   int32_t prefix = 0;
-  while (prefix < (int32_t)n && prefix < (int32_t)m && a[prefix] == b[prefix]) prefix++;
+  while (prefix < (int32_t)n && prefix < (int32_t)m &&
+         sa[prefix].len == sb[prefix].len &&
+         memcmp(sa[prefix].ptr, sb[prefix].ptr, (size_t)sa[prefix].len * 2) == 0) prefix++;
   int32_t suffix = 0;
   while (suffix < (int32_t)n - prefix && suffix < (int32_t)m - prefix &&
-         a[n - 1 - suffix] == b[m - 1 - suffix]) suffix++;
+         sa[n - 1 - suffix].len == sb[m - 1 - suffix].len &&
+         memcmp(sa[n - 1 - suffix].ptr, sb[m - 1 - suffix].ptr, (size_t)sa[n - 1 - suffix].len * 2) == 0) suffix++;
+
+  // Intern only the middle lines. Distinct lines are at most the middle
+  // lines, and the table must never fill: intern_get probes forever for an
+  // empty slot when none is left. Keep the load at or below one half.
+  // (The practice cases already carry ~16k-23k distinct lines per text, so
+  // a fixed 2^15-slot table sat close to the edge; a text of 66k unique
+  // lines hung the entry outright.)
+  int32_t mid_n_lines = (int32_t)n - prefix - suffix;
+  int32_t mid_m_lines = (int32_t)m - prefix - suffix;
+  uint32_t total_mid = (uint32_t)(mid_n_lines + mid_m_lines);
+  uint32_t cap = 1u << 15;
+  while ((uint64_t)cap < (uint64_t)total_mid * 2) cap <<= 1;
+  Intern in;
+  if (!intern_init(&in, cap)) { free(sa); free(sb); return 0; }
+  uint32_t *a = (uint32_t *)malloc((mid_n_lines > 0 ? (size_t)mid_n_lines : 1) * sizeof(uint32_t));
+  uint32_t *b = (uint32_t *)malloc((mid_m_lines > 0 ? (size_t)mid_m_lines : 1) * sizeof(uint32_t));
+  if (!a || !b) { free(a); free(b); free(sa); free(sb); free(in.slots); return 0; }
+  for (int32_t i = 0; i < mid_n_lines; i++)
+    a[i] = intern_get(&in, sa[prefix + i].ptr, sa[prefix + i].len);
+  for (int32_t j = 0; j < mid_m_lines; j++)
+    b[j] = intern_get(&in, sb[prefix + j].ptr, sb[prefix + j].len);
 
   Run *mid = NULL;
-  int32_t mid_n = chunked_runs(a + prefix, (int32_t)n - prefix - suffix,
-                              b + prefix, (int32_t)m - prefix - suffix, &mid);
+  int32_t mid_n = chunked_runs(a, mid_n_lines, b, mid_m_lines, &mid);
   if (mid_n < 0) { free(sa); free(sb); free(a); free(b); free(in.slots); return 0; }
 
   // Full run list: prefix keep, middle runs, suffix keep.
